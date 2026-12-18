@@ -167,6 +167,53 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["phone", "createdAt"]
+    },
+    "VisitorAnalyticsSummary": {
+      "title": "VisitorAnalyticsSummary",
+      "description": "Lifetime website visitor summary seeded at historical baseline 830",
+      "type": "object",
+      "properties": {
+        "totalVisitors": { "type": "number" },
+        "historicalBaseline": { "type": "number" },
+        "newUniqueVisitors": { "type": "number" },
+        "seededAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["totalVisitors", "historicalBaseline", "updatedAt"]
+    },
+    "VisitorDailyCount": {
+      "title": "VisitorDailyCount",
+      "description": "Unique daily visitor counter partitioned by IST date (YYYY-MM-DD)",
+      "type": "object",
+      "properties": {
+        "dateIst": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "uniqueVisitors": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["dateIst", "uniqueVisitors", "updatedAt"]
+    },
+    "VisitorUniqueRecord": {
+      "title": "VisitorUniqueRecord",
+      "description": "Anonymous persistent visitor deduplication marker",
+      "type": "object",
+      "properties": {
+        "visitorId": { "type": "string", "maxLength": 128 },
+        "firstSeenAt": { "type": "string" },
+        "lastDateIst": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["visitorId", "firstSeenAt"]
+    },
+    "VisitorPresence": {
+      "title": "VisitorPresence",
+      "description": "Ephemeral active visitor heartbeat session record",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "visitorId": { "type": "string", "maxLength": 128 },
+        "lastSeenAt": { "type": "string" }
+      },
+      "required": ["sessionId", "visitorId", "lastSeenAt"]
     }
   },
   "firestore": {
@@ -201,6 +248,18 @@
     "/users/{userId}/chats/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "User-specific multi-turn AI consultation chat history"
+    },
+    "/visitor_analytics/{docId}": {
+      "schema": { "$ref": "#/entities/VisitorAnalyticsSummary" },
+      "description": "Strictly admin-only visitor analytics counters (summary and daily IST documents)"
+    },
+    "/visitor_unique_registry/{visitorKey}": {
+      "schema": { "$ref": "#/entities/VisitorUniqueRecord" },
+      "description": "Strictly admin-only unique visitor deduplication registry"
+    },
+    "/visitor_presence/{sessionId}": {
+      "schema": { "$ref": "#/entities/VisitorPresence" },
+      "description": "Strictly admin-only active visitor heartbeat sessions"
     }
   }
 }

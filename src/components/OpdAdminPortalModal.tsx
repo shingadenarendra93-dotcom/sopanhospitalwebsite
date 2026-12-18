@@ -40,8 +40,10 @@ import {
   Edit3,
   RefreshCcw,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  BarChart3
 } from 'lucide-react';
+import { VisitorAnalyticsPanel } from './VisitorAnalyticsPanel';
 import { Appointment, OpdAuditLog, HospitalEvent } from '../types';
 import { 
   subscribeToAppointments, 
@@ -92,7 +94,7 @@ interface OpdAdminPortalModalProps {
   onClose?: () => void;
   onAppointmentsUpdated?: () => void;
   isEmbedded?: boolean;
-  initialTab?: 'fee' | 'content' | 'counter' | 'appointments' | 'logs' | 'gallery';
+  initialTab?: 'fee' | 'content' | 'counter' | 'appointments' | 'logs' | 'gallery' | 'visitors';
 }
 
 export const OpdAdminPortalModal: React.FC<OpdAdminPortalModalProps> = ({
@@ -108,9 +110,10 @@ export const OpdAdminPortalModal: React.FC<OpdAdminPortalModalProps> = ({
   const [usernameInput, setUsernameInput] = useState<string>('');
   const [passwordInput, setPasswordInput] = useState<string>('');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [visitorAnalyticsToken, setVisitorAnalyticsToken] = useState<string | null>(null);
 
   // Active Admin View Tab
-  const [activeAdminTab, setActiveAdminTab] = useState<'fee' | 'content' | 'counter' | 'appointments' | 'logs' | 'gallery'>(initialTab);
+  const [activeAdminTab, setActiveAdminTab] = useState<'fee' | 'content' | 'counter' | 'appointments' | 'logs' | 'gallery' | 'visitors'>(initialTab);
   const adminTabsNavRef = useRef<HTMLDivElement>(null);
 
   const scrollAdminTabs = (direction: 'left' | 'right') => {
@@ -302,6 +305,7 @@ export const OpdAdminPortalModal: React.FC<OpdAdminPortalModalProps> = ({
     setAdminSession(null);
     setIsLoggedIn(false);
     setAdminUser(null);
+    setVisitorAnalyticsToken(null);
     setUsernameInput('');
     setPasswordInput('');
     setAuthError(null);
@@ -983,6 +987,19 @@ export const OpdAdminPortalModal: React.FC<OpdAdminPortalModalProps> = ({
                 >
                   <Camera className="w-4 h-4 shrink-0" />
                   <span className="whitespace-nowrap">Occasion Photos ({hospitalEvents.length})</span>
+                </button>
+
+                <button
+                  data-active={activeAdminTab === 'visitors' ? 'true' : 'false'}
+                  onClick={() => setActiveAdminTab('visitors')}
+                  className={`admin-mobile-tab-btn touch-friendly-btn pb-2.5 px-3 sm:px-4 text-xs font-bold border-b-2 flex items-center gap-1.5 sm:gap-2 transition-all shrink-0 cursor-pointer ${
+                    activeAdminTab === 'visitors'
+                      ? 'border-cyan-600 text-cyan-800'
+                      : 'border-transparent text-slate-500 hover:text-slate-900'
+                  }`}
+                >
+                  <BarChart3 className="w-4 h-4 shrink-0" />
+                  <span className="whitespace-nowrap">Visitor Analytics</span>
                 </button>
               </div>
 
@@ -2364,6 +2381,14 @@ export const OpdAdminPortalModal: React.FC<OpdAdminPortalModalProps> = ({
                   </div>
                 )}
               </div>
+            )}
+
+            {/* TAB 6: ADMIN-ONLY VISITOR ANALYTICS */}
+            {activeAdminTab === 'visitors' && (
+              <VisitorAnalyticsPanel
+                memoryToken={visitorAnalyticsToken}
+                onTokenChange={setVisitorAnalyticsToken}
+              />
             )}
           </div>
         )}

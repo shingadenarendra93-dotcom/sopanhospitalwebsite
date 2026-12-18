@@ -17,7 +17,8 @@ import {
   addDoc, 
   query, 
   where, 
-  getDocs 
+  getDocs,
+  runTransaction 
 } from 'firebase/firestore';
 
 dotenv.config();
@@ -1547,6 +1548,568 @@ Remind patients that in acute emergencies (such as sudden weakness, facial drop,
     } catch (err: any) {
       console.error('Error in /api/patient-auth/appointments:', err);
       return res.status(500).json({ error: err?.message || 'Failed to fetch authenticated appointments' });
+    }
+  });
+
+  // ========================================================
+  // ADMIN-ONLY VISITOR ANALYTICS & CONCURRENCY-SAFE TRACKING
+  // ========================================================
+  const HISTORICAL_VISITOR_BASELINE = 830;
+  const LIVE_VISITOR_TTL_MS = 65 * 1000; // 65 seconds heartbeat expiration
+  const VISITOR_DATA_DIR = path.join(process.cwd(), '.data');
+  const VISITOR_STORE_PATH = path.join(VISITOR_DATA_DIR, 'visitor-analytics.json');
+  const VISITOR_SESSION_SECRET = process.env.ADMIN_ANALYTICS_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+  const ALLOWED_VISITOR_ADMIN_EMAIL = (process.env.ADMIN_ANALYTICS_EMAIL || 'shingadenarendra93@gmail.com').trim().toLowerCase();
+
+  interface VisitorAnalyticsStore {
+    historicalBaseline: number;
+    totalVisitors: number;
+    seededAt: string;
+    updatedAt: string;
+    lifetimeVisitorIds: string[];
+    dailyUniqueVisitors: Record<string, string[]>;
+    adminPasscodeHash?: string;
+    adminPasscodeSalt?: string;
+    passcodeFailedAttempts?: number;
+    passcodeLockedUntil?: string | null;
+    firestoreSyncStatus?: 'synced' | 'rules_protected' | 'pending';
+  }
+
+  interface ActiveVisitorSession {
+    visitorId: string;
+    lastSeenAt: number;
+  }
+
+  // Active presence sessions (in-memory, automatically expired by TTL)
+  const activeVisitorSessions = new Map<string, ActiveVisitorSession>();
+
+  // Serialized async transaction queue to guarantee zero race conditions under concurrent arrivals
+  let visitorMutationQueue: Promise<any> = Promise.resolve();
+  function enqueueVisitorMutation<T>(task: () => Promise<T>): Promise<T> {
+    const run = visitorMutationQueue.then(task, task);
+    visitorMutationQueue = run.catch(() => {});
+    return run;
+  }
+
+  function getIstDateKey(dateObj: Date = new Date()): string {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(dateObj);
+  }
+
+  function getIstTimestampDisplay(dateObj: Date = new Date()): string {
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true
+    }).format(dateObj) + ' IST';
+  }
+
+  function isValidAnalyticsIdentifier(val: unknown): val is string {
+    return typeof val === 'string' && /^[a-zA-Z0-9_-]{8,128}$/.test(val);
+  }
+
+  function pruneExpiredActiveSessions(nowMs: number = Date.now()): number {
+    const uniqueActiveVisitors = new Set<string>();
+    for (const [sessionId, session] of activeVisitorSessions.entries()) {
+      if (nowMs - session.lastSeenAt > LIVE_VISITOR_TTL_MS) {
+        activeVisitorSessions.delete(sessionId);
+      } else {
+        uniqueActiveVisitors.add(session.visitorId);
+      }
+    }
+    return uniqueActiveVisitors.size;
+  }
+
+  function loadVisitorStore(): VisitorAnalyticsStore {
+    try {
+      if (!fs.existsSync(VISITOR_DATA_DIR)) {
+        fs.mkdirSync(VISITOR_DATA_DIR, { recursive: true });
+      }
+      if (fs.existsSync(VISITOR_STORE_PATH)) {
+        const raw = fs.readFileSync(VISITOR_STORE_PATH, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<VisitorAnalyticsStore>;
+        const lifetimeIds = Array.isArray(parsed.lifetimeVisitorIds)
+          ? parsed.lifetimeVisitorIds.filter(isValidAnalyticsIdentifier)
+          : [];
+        // Never overwrite or drop below verified historical baseline 830
+        const computedTotal = Math.max(
+          HISTORICAL_VISITOR_BASELINE,
+          typeof parsed.totalVisitors === 'number' ? parsed.totalVisitors : HISTORICAL_VISITOR_BASELINE,
+          HISTORICAL_VISITOR_BASELINE + lifetimeIds.length
+        );
+        return {
+          historicalBaseline: HISTORICAL_VISITOR_BASELINE,
+          totalVisitors: computedTotal,
+          seededAt: parsed.seededAt || new Date().toISOString(),
+          updatedAt: parsed.updatedAt || new Date().toISOString(),
+          lifetimeVisitorIds: lifetimeIds,
+          dailyUniqueVisitors: (parsed.dailyUniqueVisitors && typeof parsed.dailyUniqueVisitors === 'object')
+            ? parsed.dailyUniqueVisitors
+            : {},
+          adminPasscodeHash: parsed.adminPasscodeHash,
+          adminPasscodeSalt: parsed.adminPasscodeSalt,
+          passcodeFailedAttempts: parsed.passcodeFailedAttempts || 0,
+          passcodeLockedUntil: parsed.passcodeLockedUntil || null,
+          firestoreSyncStatus: parsed.firestoreSyncStatus || 'pending'
+        };
+      }
+    } catch (err) {
+      console.warn('Notice initializing visitor store:', err);
+    }
+
+    const initialStore: VisitorAnalyticsStore = {
+      historicalBaseline: HISTORICAL_VISITOR_BASELINE,
+      totalVisitors: HISTORICAL_VISITOR_BASELINE,
+      seededAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      lifetimeVisitorIds: [],
+      dailyUniqueVisitors: {},
+      firestoreSyncStatus: 'pending'
+    };
+    saveVisitorStoreAtomic(initialStore);
+    return initialStore;
+  }
+
+  function saveVisitorStoreAtomic(store: VisitorAnalyticsStore): void {
+    if (!fs.existsSync(VISITOR_DATA_DIR)) {
+      fs.mkdirSync(VISITOR_DATA_DIR, { recursive: true });
+    }
+    // Prune daily buckets older than 30 days to keep disk store compact
+    const todayIst = getIstDateKey();
+    const cutoffDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const cutoffIst = getIstDateKey(cutoffDate);
+    const prunedDaily: Record<string, string[]> = {};
+    for (const [dateKey, ids] of Object.entries(store.dailyUniqueVisitors || {})) {
+      if ((dateKey >= cutoffIst || dateKey === todayIst) && Array.isArray(ids)) {
+        prunedDaily[dateKey] = ids;
+      }
+    }
+    store.dailyUniqueVisitors = prunedDaily;
+    store.totalVisitors = Math.max(HISTORICAL_VISITOR_BASELINE, store.totalVisitors);
+    store.historicalBaseline = HISTORICAL_VISITOR_BASELINE;
+
+    const tmpPath = `${VISITOR_STORE_PATH}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
+    fs.renameSync(tmpPath, VISITOR_STORE_PATH);
+  }
+
+  // Attempt atomic Firestore transaction for visitor counter (respects strict rules if locked down)
+  async function trySyncVisitorVisitToFirestore(visitorId: string, istDateKey: string): Promise<'synced' | 'rules_protected'> {
+    try {
+      const summaryRef = doc(db, 'visitor_analytics', 'summary');
+      const dailyRef = doc(db, 'visitor_analytics', `daily_${istDateKey}`);
+      const lifetimeVisitorRef = doc(db, 'visitor_unique_registry', `life_${visitorId}`);
+      const dailyVisitorRef = doc(db, 'visitor_unique_registry', `day_${istDateKey}_${visitorId}`);
+
+      await runTransaction(db, async (tx) => {
+        const [summarySnap, dailySnap, lifeSnap, dayVisitorSnap] = await Promise.all([
+          tx.get(summaryRef),
+          tx.get(dailyRef),
+          tx.get(lifetimeVisitorRef),
+          tx.get(dailyVisitorRef)
+        ]);
+
+        const nowIso = new Date().toISOString();
+        const existingTotal = summarySnap.exists()
+          ? Math.max(HISTORICAL_VISITOR_BASELINE, Number(summarySnap.data()?.totalVisitors) || HISTORICAL_VISITOR_BASELINE)
+          : HISTORICAL_VISITOR_BASELINE;
+
+        let nextTotal = existingTotal;
+        if (!lifeSnap.exists()) {
+          nextTotal = existingTotal + 1;
+          tx.set(lifetimeVisitorRef, {
+            visitorId,
+            firstSeenAt: nowIso,
+            lastDateIst: istDateKey,
+            updatedAt: nowIso
+          });
+        }
+
+        if (!summarySnap.exists() || !lifeSnap.exists()) {
+          tx.set(summaryRef, {
+            totalVisitors: nextTotal,
+            historicalBaseline: HISTORICAL_VISITOR_BASELINE,
+            newUniqueVisitors: Math.max(0, nextTotal - HISTORICAL_VISITOR_BASELINE),
+            seededAt: summarySnap.exists() ? (summarySnap.data()?.seededAt || nowIso) : nowIso,
+            updatedAt: nowIso
+          }, { merge: true });
+        }
+
+        const existingDaily = dailySnap.exists() ? (Number(dailySnap.data()?.uniqueVisitors) || 0) : 0;
+        if (!dayVisitorSnap.exists()) {
+          tx.set(dailyVisitorRef, {
+            visitorId,
+            firstSeenAt: nowIso,
+            lastDateIst: istDateKey,
+            updatedAt: nowIso
+          });
+          tx.set(dailyRef, {
+            dateIst: istDateKey,
+            uniqueVisitors: existingDaily + 1,
+            updatedAt: nowIso
+          }, { merge: true });
+        }
+      });
+
+      return 'synced';
+    } catch {
+      // Expected when firestore.rules strictly blocks unauthenticated writes (allow write: if false)
+      return 'rules_protected';
+    }
+  }
+
+  // Google x509 cert cache for cryptographic Firebase ID Token verification
+  let googleCertCache: { certs: Record<string, string>; expiresAt: number } | null = null;
+  async function getGoogleSecureTokenCerts(): Promise<Record<string, string>> {
+    if (googleCertCache && googleCertCache.expiresAt > Date.now()) {
+      return googleCertCache.certs;
+    }
+    const resp = await fetch('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com');
+    if (!resp.ok) {
+      throw new Error('Failed to fetch Google Firebase token certificates');
+    }
+    const certs = (await resp.json()) as Record<string, string>;
+    const cacheControl = resp.headers.get('cache-control') || '';
+    const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+    const ttlMs = maxAgeMatch ? parseInt(maxAgeMatch[1], 10) * 1000 : 3600 * 1000;
+    googleCertCache = { certs, expiresAt: Date.now() + ttlMs };
+    return certs;
+  }
+
+  async function verifyFirebaseAdminIdToken(idToken: string): Promise<{ valid: boolean; email?: string; uid?: string }> {
+    try {
+      const parts = idToken.split('.');
+      if (parts.length !== 3) return { valid: false };
+      const [headerB64, payloadB64, sigB64] = parts;
+      const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+      const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+
+      if (header.alg !== 'RS256' || !header.kid) return { valid: false };
+      const certs = await getGoogleSecureTokenCerts();
+      const certPem = certs[header.kid];
+      if (!certPem) return { valid: false };
+
+      const verifier = crypto.createVerify('RSA-SHA256');
+      verifier.update(`${headerB64}.${payloadB64}`);
+      verifier.end();
+      const sigBuf = Buffer.from(sigB64, 'base64url');
+      if (!verifier.verify(certPem, sigBuf)) return { valid: false };
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (payload.aud !== firebaseConfig.projectId) return { valid: false };
+      if (payload.iss !== `https://securetoken.google.com/${firebaseConfig.projectId}`) return { valid: false };
+      if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return { valid: false };
+      if (typeof payload.iat !== 'number' || payload.iat > nowSec + 60) return { valid: false };
+      if (typeof payload.sub !== 'string' || !payload.sub) return { valid: false };
+      if (payload.email_verified !== true || typeof payload.email !== 'string') return { valid: false };
+      if (payload.email.toLowerCase() !== ALLOWED_VISITOR_ADMIN_EMAIL) return { valid: false };
+
+      return { valid: true, email: payload.email.toLowerCase(), uid: payload.sub };
+    } catch {
+      return { valid: false };
+    }
+  }
+
+  function createVisitorAdminToken(subject: string): string {
+    const payload = {
+      sub: subject,
+      scope: 'visitor_analytics_admin',
+      exp: Date.now() + 12 * 60 * 60 * 1000,
+      iat: Date.now()
+    };
+    const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const sig = crypto.createHmac('sha256', VISITOR_SESSION_SECRET).update(encoded).digest('base64url');
+    return `${encoded}.${sig}`;
+  }
+
+  function verifyVisitorAdminToken(token: string): boolean {
+    try {
+      if (!token || !token.includes('.')) return false;
+      const [encoded, sig] = token.split('.');
+      const expected = crypto.createHmac('sha256', VISITOR_SESSION_SECRET).update(encoded).digest('base64url');
+      if (sig.length !== expected.length) return false;
+      if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return false;
+      const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+      return payload.scope === 'visitor_analytics_admin' && typeof payload.exp === 'number' && payload.exp > Date.now();
+    } catch {
+      return false;
+    }
+  }
+
+  async function requireVisitorAdmin(req: express.Request): Promise<{ authorized: boolean; method?: string }> {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (!token) return { authorized: false };
+
+    if (verifyVisitorAdminToken(token)) {
+      return { authorized: true, method: 'server-admin-session' };
+    }
+
+    const fbCheck = await verifyFirebaseAdminIdToken(token);
+    if (fbCheck.valid) {
+      return { authorized: true, method: 'firebase-auth' };
+    }
+
+    return { authorized: false };
+  }
+
+  // Ensure initial store exists with baseline 830 on server start
+  loadVisitorStore();
+
+  // 1. Public silent unique visitor tracking (NEVER returns analytics data)
+  app.post('/api/visitors/track', async (req, res) => {
+    try {
+      // Exclude visits from verified Firebase Admin if Authorization Bearer token is present
+      const authHeader = req.headers.authorization || '';
+      const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
+      if (bearer) {
+        const fbAdmin = await verifyFirebaseAdminIdToken(bearer);
+        if (fbAdmin.valid) {
+          const sid = req.body?.sessionId;
+          if (isValidAnalyticsIdentifier(sid)) {
+            activeVisitorSessions.delete(sid);
+          }
+          return res.json({ ok: true });
+        }
+      }
+
+      const { visitorId, sessionId } = req.body || {};
+      if (!isValidAnalyticsIdentifier(visitorId) || !isValidAnalyticsIdentifier(sessionId)) {
+        return res.status(400).json({ ok: false });
+      }
+
+      const nowMs = Date.now();
+      const istDateKey = getIstDateKey(new Date(nowMs));
+
+      await enqueueVisitorMutation(async () => {
+        const store = loadVisitorStore();
+
+        // Update active session presence
+        activeVisitorSessions.set(sessionId, { visitorId, lastSeenAt: nowMs });
+        pruneExpiredActiveSessions(nowMs);
+
+        let changed = false;
+        if (!store.lifetimeVisitorIds.includes(visitorId)) {
+          store.lifetimeVisitorIds.push(visitorId);
+          store.totalVisitors = Math.max(
+            HISTORICAL_VISITOR_BASELINE,
+            store.totalVisitors + 1,
+            HISTORICAL_VISITOR_BASELINE + store.lifetimeVisitorIds.length
+          );
+          changed = true;
+        }
+
+        const todayList = Array.isArray(store.dailyUniqueVisitors[istDateKey])
+          ? store.dailyUniqueVisitors[istDateKey]
+          : [];
+        if (!todayList.includes(visitorId)) {
+          todayList.push(visitorId);
+          store.dailyUniqueVisitors[istDateKey] = todayList;
+          changed = true;
+        }
+
+        if (changed) {
+          store.updatedAt = new Date(nowMs).toISOString();
+          const syncStatus = await trySyncVisitorVisitToFirestore(visitorId, istDateKey);
+          store.firestoreSyncStatus = syncStatus;
+          saveVisitorStoreAtomic(store);
+        }
+      });
+
+      // Strictly return { ok: true } — never expose visitor counts on public endpoints
+      return res.json({ ok: true });
+    } catch {
+      return res.status(500).json({ ok: false });
+    }
+  });
+
+  // 2. Public silent active visitor heartbeat (NEVER returns analytics data)
+  app.post('/api/visitors/heartbeat', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
+      if (bearer) {
+        const fbAdmin = await verifyFirebaseAdminIdToken(bearer);
+        if (fbAdmin.valid) {
+          const sid = req.body?.sessionId;
+          if (isValidAnalyticsIdentifier(sid)) {
+            activeVisitorSessions.delete(sid);
+          }
+          return res.json({ ok: true });
+        }
+      }
+
+      const { visitorId, sessionId } = req.body || {};
+      if (!isValidAnalyticsIdentifier(visitorId) || !isValidAnalyticsIdentifier(sessionId)) {
+        return res.status(400).json({ ok: false });
+      }
+      const nowMs = Date.now();
+      activeVisitorSessions.set(sessionId, { visitorId, lastSeenAt: nowMs });
+      pruneExpiredActiveSessions(nowMs);
+      return res.json({ ok: true });
+    } catch {
+      return res.status(500).json({ ok: false });
+    }
+  });
+
+  // 3. Public silent visitor session leave / admin switch cleanup
+  app.post('/api/visitors/leave', (req, res) => {
+    try {
+      let body = req.body;
+      if (typeof body === 'string') {
+        try { body = JSON.parse(body); } catch { body = {}; }
+      }
+      const { sessionId } = body || {};
+      if (isValidAnalyticsIdentifier(sessionId)) {
+        activeVisitorSessions.delete(sessionId);
+      }
+      pruneExpiredActiveSessions(Date.now());
+      return res.json({ ok: true });
+    } catch {
+      return res.status(500).json({ ok: false });
+    }
+  });
+
+  // 4. Admin-only: Check analytics passcode setup state (no sensitive counts or secrets exposed)
+  app.get('/api/admin/visitor-analytics/auth-status', (_req, res) => {
+    const store = loadVisitorStore();
+    const hasEnvPasscode = Boolean(process.env.ADMIN_ANALYTICS_PASSCODE && process.env.ADMIN_ANALYTICS_PASSCODE.trim().length > 0);
+    const hasClaimedPasscode = Boolean(store.adminPasscodeHash && store.adminPasscodeSalt);
+    res.json({
+      requiresInitialSetup: !hasEnvPasscode && !hasClaimedPasscode,
+      hasEnvPasscode
+    });
+  });
+
+  // 5. Admin-only: Setup or verify server-side analytics passcode (returns memory-only Bearer token)
+  app.post('/api/admin/visitor-analytics/auth', async (req, res) => {
+    try {
+      const { passcode, mode } = req.body || {};
+      if (typeof passcode !== 'string' || passcode.trim().length < 4 || passcode.trim().length > 128) {
+        return res.status(400).json({ error: 'Please enter a valid passcode (minimum 4 characters).' });
+      }
+      const trimmed = passcode.trim();
+      const envPasscode = (process.env.ADMIN_ANALYTICS_PASSCODE || '').trim();
+
+      const result = await enqueueVisitorMutation(async () => {
+        const store = loadVisitorStore();
+
+        if (store.passcodeLockedUntil && new Date(store.passcodeLockedUntil).getTime() > Date.now()) {
+          const mins = Math.ceil((new Date(store.passcodeLockedUntil).getTime() - Date.now()) / 60000);
+          return { status: 423, body: { error: `Too many failed attempts. Please wait ${mins} minute(s).` } };
+        }
+
+        // Configured env passcode always overrides claimed hash
+        if (envPasscode.length > 0) {
+          const digestA = crypto.createHash('sha256').update(trimmed).digest();
+          const digestB = crypto.createHash('sha256').update(envPasscode).digest();
+          if (!crypto.timingSafeEqual(digestA, digestB)) {
+            const fails = (store.passcodeFailedAttempts || 0) + 1;
+            store.passcodeFailedAttempts = fails;
+            if (fails >= 5) {
+              store.passcodeLockedUntil = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+            }
+            saveVisitorStoreAtomic(store);
+            return { status: 401, body: { error: 'Invalid administrator analytics passcode.' } };
+          }
+          store.passcodeFailedAttempts = 0;
+          store.passcodeLockedUntil = null;
+          saveVisitorStoreAtomic(store);
+          return { status: 200, body: { success: true, token: createVisitorAdminToken('env-admin') } };
+        }
+
+        // First-run one-time claim if no passcode claimed yet
+        if (!store.adminPasscodeHash || !store.adminPasscodeSalt) {
+          if (mode !== 'setup') {
+            return { status: 400, body: { error: 'Initial administrator analytics passcode setup is required.', requiresInitialSetup: true } };
+          }
+          if (trimmed.length < 6) {
+            return { status: 400, body: { error: 'Initial analytics passcode must be at least 6 characters.' } };
+          }
+          const salt = crypto.randomBytes(16).toString('hex');
+          const hash = crypto.scryptSync(trimmed, salt, 64).toString('hex');
+          store.adminPasscodeSalt = salt;
+          store.adminPasscodeHash = hash;
+          store.passcodeFailedAttempts = 0;
+          store.passcodeLockedUntil = null;
+          saveVisitorStoreAtomic(store);
+          return { status: 200, body: { success: true, token: createVisitorAdminToken('claimed-admin') } };
+        }
+
+        // Verify against claimed scrypt hash
+        const candidateHash = crypto.scryptSync(trimmed, store.adminPasscodeSalt, 64).toString('hex');
+        const isMatch = crypto.timingSafeEqual(
+          Buffer.from(candidateHash, 'hex'),
+          Buffer.from(store.adminPasscodeHash, 'hex')
+        );
+        if (!isMatch) {
+          const fails = (store.passcodeFailedAttempts || 0) + 1;
+          store.passcodeFailedAttempts = fails;
+          if (fails >= 5) {
+            store.passcodeLockedUntil = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+          }
+          saveVisitorStoreAtomic(store);
+          return { status: 401, body: { error: 'Incorrect analytics passcode.' } };
+        }
+
+        store.passcodeFailedAttempts = 0;
+        store.passcodeLockedUntil = null;
+        saveVisitorStoreAtomic(store);
+        return { status: 200, body: { success: true, token: createVisitorAdminToken('claimed-admin') } };
+      });
+
+      return res.status(result.status).json(result.body);
+    } catch (err: any) {
+      console.error('Error in /api/admin/visitor-analytics/auth:', err);
+      return res.status(500).json({ error: 'Authentication error' });
+    }
+  });
+
+  // 6. Strictly Admin-Only Visitor Analytics Read Endpoint
+  app.get('/api/admin/visitor-analytics', async (req, res) => {
+    try {
+      const authCheck = await requireVisitorAdmin(req);
+      if (!authCheck.authorized) {
+        return res.status(401).json({ error: 'Unauthorized: Administrator authentication required to view Visitor Analytics.' });
+      }
+
+      const now = new Date();
+      const todayIst = getIstDateKey(now);
+      const liveActiveVisitors = pruneExpiredActiveSessions(now.getTime());
+      const store = loadVisitorStore();
+
+      const todayIds = Array.isArray(store.dailyUniqueVisitors[todayIst])
+        ? store.dailyUniqueVisitors[todayIst]
+        : [];
+
+      const totalVisitors = Math.max(HISTORICAL_VISITOR_BASELINE, store.totalVisitors);
+
+      return res.json({
+        success: true,
+        totalVisitors,
+        historicalBaseline: HISTORICAL_VISITOR_BASELINE,
+        newUniqueSinceBaseline: Math.max(0, totalVisitors - HISTORICAL_VISITOR_BASELINE),
+        todayVisitors: todayIds.length,
+        todayDateIst: todayIst,
+        liveActiveVisitors,
+        activeSessionTtlSeconds: Math.round(LIVE_VISITOR_TTL_MS / 1000),
+        firestoreSyncStatus: store.firestoreSyncStatus || 'rules_protected',
+        lastUpdatedAt: store.updatedAt,
+        istTimestamp: getIstTimestampDisplay(now),
+        authMethod: authCheck.method
+      });
+    } catch (err: any) {
+      console.error('Error in /api/admin/visitor-analytics:', err);
+      return res.status(500).json({ error: 'Failed to load visitor analytics' });
     }
   });
 

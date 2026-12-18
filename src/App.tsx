@@ -13,7 +13,7 @@ import { HospitalEventsGallery } from './components/HospitalEventsGallery';
 import { HospitalMapLocation } from './components/HospitalMapLocation';
 import { SymptomChecker } from './components/SymptomChecker';
 import { OpdAdminPortalModal } from './components/OpdAdminPortalModal';
-import { AuthProvider } from './context/AuthContext';
+import { AuthProvider, useAuth } from './context/AuthContext';
 import { LanguageProvider, useLanguage } from './context/LanguageContext';
 import { WhatsAppContactModal } from './components/WhatsAppContactModal';
 import { Footer } from './components/Footer';
@@ -37,9 +37,11 @@ import {
   Calendar
 } from 'lucide-react';
 import { getNextDateString } from './utils/opdSlotUtils';
+import { startSilentVisitorTracking } from './utils/visitorTracking';
 
 function MainApp() {
   const { t, language } = useLanguage();
+  const { user: firebaseUser } = useAuth();
   const [activeTab, setActiveTab] = useState<string>('patient-portal');
   const [appointmentPrefill, setAppointmentPrefill] = useState<{
     symptoms?: string;
@@ -168,6 +170,12 @@ function MainApp() {
       window.removeEventListener('storage', refreshOpdCounter);
     };
   }, [refreshOpdCounter]);
+
+  React.useEffect(() => {
+    return startSilentVisitorTracking(
+      firebaseUser ? () => firebaseUser.getIdToken() : undefined
+    );
+  }, [firebaseUser]);
 
   const handleOpenWhatsApp = (template = 'stroke-emergency') => {
     setWhatsAppDefaultTemplate(template);

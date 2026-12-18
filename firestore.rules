@@ -66,5 +66,45 @@ service cloud.firestore {
     match /test/{docId} {
       allow read, write: if true;
     }
+
+    // Strict Admin-Only helpers for Visitor Analytics
+    function isValidAnalyticsDocId(docId) {
+      return docId is string && docId.size() >= 1 && docId.size() <= 128 && docId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isVisitorAdmin() {
+      return isAuthenticated() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (request.auth.token.email == 'shingadenarendra93@gmail.com' && request.auth.token.email_verified == true)
+      );
+    }
+
+    // Admin registry (read-only for the authenticated admin UID itself)
+    match /admins/{adminUid} {
+      allow get: if isAuthenticated() && isValidAnalyticsDocId(adminUid) && request.auth.uid == adminUid;
+      allow list, write: if false;
+    }
+
+    // Strictly Admin-Only Visitor Analytics (summary + IST daily counts)
+    // Public visitors can NEVER read analytics or directly modify the total visitor counter.
+    match /visitor_analytics/{docId} {
+      allow get: if isValidAnalyticsDocId(docId) && isVisitorAdmin();
+      allow list: if isVisitorAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Strictly Admin-Only Unique Visitor Registry
+    match /visitor_unique_registry/{visitorKey} {
+      allow get: if isValidAnalyticsDocId(visitorKey) && isVisitorAdmin();
+      allow list: if isVisitorAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Strictly Admin-Only Live Active Visitor Presence
+    match /visitor_presence/{sessionId} {
+      allow get: if isValidAnalyticsDocId(sessionId) && isVisitorAdmin();
+      allow list: if isVisitorAdmin();
+      allow create, update, delete: if false;
+    }
   }
 }
